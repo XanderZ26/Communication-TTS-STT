@@ -1,0 +1,88 @@
+import os
+import json
+import queue
+import sounddevice as sd
+from vosk import Model, KaldiRecognizer
+import Levenshtein
+import subprocess
+
+# --- CONFIGURATION ---
+MODEL_PATH = "vosk-model-small-fr-0.22"  # Chemin vers votre dossier modèle
+PIPER_EXE = "./piper/piper"               # Chemin vers l'exécutable Piper
+PIPER_VOICE = "fr_FR-siwis-low.onnx"      # Modèle de voix Piper
+THRESHOLD = 0.7                           # Score de similitude (0 à 1)
+
+# Votre base de données de phrases spécifiques
+PHRASES_BDD = [
+    "Alerte intrusion zone nord",
+    "Demande de renfort immédiat",
+    "Fin de mission",
+    "Opérateur alpha en position",
+    "Veuillez évacuer le secteur"
+]
+
+# File d'attente pour l'audio
+q = queue.Queue()
+
+def callback(indata, frames, time, status):
+    """Capture l'audio du micro et le place dans la file"""
+    if status:
+        print(status)
+    q.put(bytes(indata))
+
+def speak_piper(text):
+    """Génère et joue du son via Piper TTS en ligne de commande"""
+    # On utilise un pipe pour envoyer le texte et lire le son directement
+    command = f"echo '{text}' | {PIPER_EXE} --model {PIPER_VOICE} --output_raw | aplay -r 22050 -f S16_LE -t raw"
+    subprocess.Popen(command, shell=True)
+
+def find_best_match(text):
+    """Compare le texte reconnu avec la BDD via Levenshtein"""
+    best_phrase = None
+    highest_score = 0
+    
+    for phrase in PHRASES_BDD:
+        # Calcul du ratio de similitude (1.0 = identique)
+        score = Levenshtein.ratio(text.lower(), phrase.lower())
+        if score > highest_score:
+            highest_score = score
+            best_phrase = phrase
+            
+    if highest_score >= THRESHOLD:
+        return best_phrase, highest_score
+    return None, 0
+
+# --- MAIN LOOP ---
+if not os.path.exists(MODEL_PATH):
+    print(f"Erreur: Le modèle Vosk est introuvable dans {MODEL_PATH}")
+    exit()
+
+model = Model(MODEL_PATH)
+rec = KaldiRecognizer(model, 16000)
+
+print("Système prêt. Écoute en cours...")
+
+with sd.RawInputStream(samplerate=16000, blocksize=8000, dtype='int16',
+                       channels=1, callback=callback):
+    
+    while True:
+        data = q.get()
+        if rec.AcceptWaveform(data):
+            result = json.loads(rec.Result())
+            text_entendu = result.get("text", "")
+            
+            if text_entendu:
+                print(f"Entendu : '{text_entendu}'")
+                
+                match, score = find_best_match(text_entendu)
+                
+                if match:
+                    print(f"Match trouvé : '{match}' (Score: {score:.2f})")
+                    # Action : Loguer dans un fichier
+                    with open("logs_communication.txt", "a") as f:
+                        f.write(f"Match: {match}\n")
+                    
+                    # Action : Diffuser aux autres (via Piper)
+                    speak_piper(match)
+                else:
+                    print("Phrase non reconnue ou score trop faible.")
